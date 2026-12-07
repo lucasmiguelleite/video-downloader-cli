@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"youtube-downloader/internal/downloader"
 
@@ -125,57 +124,24 @@ func openFreshState(segments []string, sidecarPath, outputPath string) (*fetchSt
 }
 
 func (s *fetchState) download(ctx context.Context, segments []string, opts FetchOptions, outputPath string) error {
-	bar := progressbar.DefaultBytes(-1, "Downloading")
-	for start := s.completed; start < len(segments); start += opts.Concurrency {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		end := min(start+opts.Concurrency, len(segments))
-		paths, err := fetchAndStageBatch(ctx, segments[start:end], opts, outputPath)
-		if err != nil {
-			return err
-		}
-		if err := s.appendBatch(paths, bar); err != nil {
-			cleanupSegmentFiles(paths)
-			return err
-		}
-		cleanupSegmentFiles(paths)
-		if err := s.recordBatch(end - start); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func fetchAndStageBatch(ctx context.Context, segments []string, opts FetchOptions, outputPath string) ([]string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	paths := make([]string, len(segments))
-	var firstErr error
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for i, segmentURL := range segments {
-		wg.Add(1)
-		go func(index int, rawURL string) {
-			defer wg.Done()
-			var err error
-			paths[index], err = stageSegmentWithRetry(ctx, rawURL, outputPath, opts)
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("fetch and stage segment %s: %w", rawURL, err)
-					cancel()
-				}
-				mu.Unlock()
-			}
-		}(i, segmentURL)
+	// Allow workers to run up to one extra round ahead of the head segment, so
+	// staged temp files on disk stay bounded by 2*Concurrency.
+	window := make(chan struct{}, 2*opts.Concurrency)
+	jobs := produceJobs(ctx, segments, s.completed, window)
+	results := stageWorkers(ctx, jobs, opts, outputPath)
+	collector := newSegmentCollector(s, window, progressbar.DefaultBytes(-1, "Downloading"))
+	if err := collector.collect(results, cancel); err != nil {
+		return err
 	}
-	wg.Wait()
-	if firstErr != nil {
-		cleanupSegmentFiles(paths)
-		return nil, firstErr
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return paths, nil
+	if collector.next != len(segments) {
+		return fmt.Errorf("hls pipeline stopped at segment %d, want %d", collector.next, len(segments))
+	}
+	return nil
 }
 
 func stageSegmentWithRetry(ctx context.Context, rawURL, outputPath string, opts FetchOptions) (string, error) {
